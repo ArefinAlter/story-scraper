@@ -7,6 +7,13 @@ Workflow
 2. Filter to works that are:
    - public domain (作品著作権フラグ == "なし")
    - have a plain-text zip download URL (テキストファイルURL)
+   - original Japanese works — NOT translations of foreign literature.
+     A work is treated as a translation (and excluded) when either:
+       * any of its credited people has the 翻訳者 (translator) role, or
+       * its 原題 (original title) field contains Latin letters, i.e. the
+         work originally had a foreign-language title.
+     This keeps Japanese authors' own writing while dropping translated
+     foreign works (Maupassant, Poe, "ALADDIN", etc.).
 3. For each work, download the zip, decode ShiftJIS → UTF-8, clean, save.
 
 Output layout
@@ -27,8 +34,10 @@ story body by "---" so it can be trivially stripped during NLP preprocessing:
 
 import csv
 import io
+import re
 import time
 import zipfile
+from collections import defaultdict
 from pathlib import Path
 
 import requests
@@ -38,12 +47,33 @@ from config import AOZORA_CSV_URL, AOZORA_DELAY, REQUEST_TIMEOUT, USER_AGENT
 from utils.cleaner import clean_aozora_text, sanitize_filename
 
 
+# A 原題 (original title) containing Latin letters signals a foreign-language
+# original, i.e. the work is a translation rather than a Japanese original.
+_LATIN = re.compile(r'[A-Za-z]')
+
+
+def _cell(row: dict, key: str) -> str:
+    """Safely read a CSV cell, tolerating short/malformed rows (None values)."""
+    return (row.get(key) or '').strip()
+
+
 # ---------------------------------------------------------------------------
 # Index parsing
 # ---------------------------------------------------------------------------
 
 def _load_csv(session: requests.Session) -> list[dict]:
-    """Download and parse the Aozora master CSV, returning de-duplicated rows."""
+    """
+    Download and parse the Aozora master CSV.
+
+    Each work spans one or more rows (one per credited person: author,
+    translator, editor …).  We aggregate the role flags across all of a
+    work's rows so translations can be detected, then return one row per
+    work (the first / author row) for works that are:
+
+    - public domain,
+    - have a plain-text download URL, and
+    - are original Japanese works (not translations).
+    """
     print("Downloading Aozora Bunko master index …")
     resp = session.get(AOZORA_CSV_URL, timeout=60)
     resp.raise_for_status()
@@ -54,26 +84,48 @@ def _load_csv(session: requests.Session) -> list[dict]:
             content = fh.read().decode('utf-8-sig')
 
     reader = csv.DictReader(io.StringIO(content))
-    works: list[dict] = []
-    seen: set[str] = set()
+
+    first_row: dict[str, dict] = {}        # work_id -> author/metadata row
+    roles: dict[str, set[str]] = defaultdict(set)
+    orig_title: dict[str, str] = {}        # work_id -> 原題 (original title)
 
     for row in reader:
-        work_id = row['作品ID'].strip()
-        if work_id in seen:
-            # Skip additional author/translator rows for the same work
+        work_id = _cell(row, '作品ID')
+        if not work_id:
             continue
 
-        text_url = row['テキストファイルURL'].strip()
-        if not text_url:
+        roles[work_id].add(_cell(row, '役割フラグ'))
+
+        ot = _cell(row, '原題')
+        if ot and work_id not in orig_title:
+            orig_title[work_id] = ot
+
+        # Keep the first row encountered (the author row) for metadata
+        if work_id not in first_row:
+            first_row[work_id] = row
+
+    works: list[dict] = []
+    excluded_translations = 0
+
+    for work_id, row in first_row.items():
+        if not _cell(row, 'テキストファイルURL'):
+            continue
+        # Only works explicitly marked as public domain
+        if _cell(row, '作品著作権フラグ') != 'なし':
             continue
 
-        # Only include works explicitly marked as public domain
-        if row['作品著作権フラグ'].strip() != 'なし':
+        # --- Exclude translations of foreign literature ---
+        if '翻訳者' in roles[work_id]:
+            excluded_translations += 1
+            continue
+        ot = orig_title.get(work_id, '')
+        if ot and _LATIN.search(ot):
+            excluded_translations += 1
             continue
 
-        seen.add(work_id)
         works.append(row)
 
+    print(f"  → excluded {excluded_translations:,} translated (non-Japanese) works")
     return works
 
 
@@ -148,13 +200,13 @@ def scrape(
     saved = skipped = errors = 0
 
     for work in tqdm(works, desc="Aozora", unit="work"):
-        work_id   = work['作品ID'].strip()
-        title     = work['作品名'].strip()
-        surname   = work['姓'].strip()
-        given     = work['名'].strip()
-        sur_rom   = work['姓ローマ字'].strip()
-        giv_rom   = work['名ローマ字'].strip()
-        text_url  = work['テキストファイルURL'].strip()
+        work_id   = _cell(work, '作品ID')
+        title     = _cell(work, '作品名')
+        surname   = _cell(work, '姓')
+        given     = _cell(work, '名')
+        sur_rom   = _cell(work, '姓ローマ字')
+        giv_rom   = _cell(work, '名ローマ字')
+        text_url  = _cell(work, 'テキストファイルURL')
 
         author_ja  = f"{surname}　{given}".strip()   # full-width space
         # Romaji: "GivenName Surname" — Western order for directory names
