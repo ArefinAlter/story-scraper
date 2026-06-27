@@ -152,13 +152,24 @@ def _extract_story(html: str, url: str, fallback_author: str, fallback_title: st
     if body_div is None:
         return {'title': title, 'author': author, 'text': ''}
 
-    # Remove noise elements in-place
+    # Collect noise elements first, then decompose — avoids mutating the tree
+    # while iterating over it (which leaves dangling None elements).
+    _NOISE_TAGS = {'script', 'style', 'iframe', 'noscript'}
+    to_remove = []
     for el in body_div.find_all(True):
-        el_classes = ' '.join(el.get('class') or [])
-        if el.name in ('script', 'style', 'iframe', 'noscript'):
+        if el is None:
+            continue
+        try:
+            el_classes = ' '.join(el.get('class') or [])
+        except AttributeError:
+            continue
+        if el.name in _NOISE_TAGS or _NOISE_CLASSES.search(el_classes):
+            to_remove.append(el)
+    for el in to_remove:
+        try:
             el.decompose()
-        elif _NOISE_CLASSES.search(el_classes):
-            el.decompose()
+        except Exception:
+            pass
 
     text = body_div.get_text(separator='\n')
     text = clean_html_text(text)
